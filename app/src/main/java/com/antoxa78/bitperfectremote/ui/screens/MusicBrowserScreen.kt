@@ -1,6 +1,7 @@
 package com.antoxa78.bitperfectremote.ui.screens
 
 import androidx.activity.compose.BackHandler
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -9,7 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,8 +32,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 // Keep absolute paths intact; only trim stray whitespace and trailing slashes.
-private fun normalizePath(path: String): String =
-    path.trim().trimEnd('/')
+private fun normalizePath(path: String): String {
+    val trimmed = path.trim()
+    if (trimmed.endsWith("://")) return trimmed
+    return trimmed.trimEnd('/')
+}
 
 // Friendly name for well-known Android storage roots, or null if not one.
 private fun storageRootName(path: String): String? = when {
@@ -101,13 +105,16 @@ fun MusicBrowserScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
     // Runs a queue command on the library connection while showing the busy bar,
     // then reports the outcome in the snackbar.
     fun runQueueAction(success: String, failurePrefix: String = "Failed", action: suspend () -> Unit) {
+        if (isBusy) return
+        isBusy = true
         scope.launch {
-            isBusy = true
             try {
                 action()
                 snackbarMessage = success
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                snackbarMessage = "$failurePrefix: ${e.message}"
+                snackbarMessage = "$failurePrefix: ${e.message ?: e.javaClass.simpleName}"
             } finally {
                 isBusy = false
             }
@@ -141,6 +148,8 @@ fun MusicBrowserScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
             val loaded = libraryClient.lsinfo(currentPath)
             entries = if (currentPath.isEmpty()) mapRootStorageNames(loaded) else loaded
             loadError = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: MpdCommandException) {
             // The server refused the listing: it is connected, so show the reason as-is
             // instead of treating this as a lost connection.
@@ -149,7 +158,7 @@ fun MusicBrowserScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
         } catch (e: Exception) {
             // If the browser connection dropped, reconnect in the background
             // and retry automatically instead of showing a stale error.
-            if (e.message?.contains("closed", true) == true || e.message?.contains("Connection", true) == true) {
+            if (e is java.io.IOException || e.message?.contains("Not connected", true) == true) {
                 scope.launch {
                     if (viewModel.reconnectBrowser()) {
                         reloadTick++
@@ -367,7 +376,7 @@ fun MusicBrowserScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                 },
                                 trailingContent = {
                                     if (!entry.isDirectory) {
-                                        IconButton(onClick = {
+                                        IconButton(enabled = !isBusy, onClick = {
                                             runQueueAction("Added to queue", failurePrefix = "Add failed") {
                                                 libraryClient.addUri(entry.file, entry.isStoredPlaylist)
                                             }
@@ -394,7 +403,7 @@ fun MusicBrowserScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                     }
                                 )
                             )
-                            Divider()
+                            HorizontalDivider()
                         }
                     }
                 }
@@ -453,7 +462,7 @@ fun MusicBrowserScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                 modifier = Modifier.fillMaxWidth().height(48.dp),
                                 shape = RoundedCornerShape(12.dp)
                             ) {
-                                Icon(Icons.Default.PlaylistAdd, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(20.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("Add to Playlist", style = MaterialTheme.typography.labelLarge)
                             }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -50,11 +51,14 @@ fun ConnectionScreen(viewModel: PlayerViewModel, onConnected: () -> Unit) {
         }
     }
 
-    val canConnect = !isConnecting && ipAddress.isNotBlank()
+    val parsedPort = port.toIntOrNull()?.takeIf { it in 1..65535 }
+    val canConnect = !isConnecting && ipAddress.isNotBlank() && parsedPort != null
     fun submit() {
+        if (ipAddress.isNotBlank() && parsedPort == null) {
+            viewModel.showError("Enter a port from 1 to 65535")
+        }
         if (!canConnect) return
-        val p = port.toIntOrNull() ?: 6600
-        viewModel.connect(ipAddress.trim(), p, password, rememberMe, serverName.trim())
+        viewModel.connect(ipAddress.trim(), parsedPort ?: return, password, rememberMe, serverName.trim())
     }
 
     Box(
@@ -241,7 +245,7 @@ fun ConnectionScreen(viewModel: PlayerViewModel, onConnected: () -> Unit) {
                         } else {
                             Text("Connect", style = MaterialTheme.typography.titleMedium)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Icon(Icons.Default.ArrowForward, contentDescription = null)
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
                         }
                     }
                 }

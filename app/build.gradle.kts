@@ -13,14 +13,18 @@ val keystoreProps = Properties().apply {
 
 android {
     namespace = "com.antoxa78.bitperfectremote"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 0
+        }
+    }
 
     defaultConfig {
         applicationId = "com.antoxa78.bitperfectremote"
         minSdk = 26
-        targetSdk = 36
-        versionCode = 16
-        versionName = "1.6.8"
+        targetSdk = 37
+        versionCode = 17
+        versionName = "1.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -44,8 +48,24 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
+            val releaseSigning = signingConfigs.findByName("release")
+            val releaseRequested = gradle.startParameter.taskNames.any { taskName ->
+                val name = taskName.substringAfterLast(':')
+                name.equals("assembleRelease", ignoreCase = true) ||
+                    name.equals("bundleRelease", ignoreCase = true)
+            }
+            if (releaseRequested) {
+                checkNotNull(releaseSigning) {
+                    "Release builds require a valid keystore.properties release signing config; refusing debug signing."
+                }
+                check(releaseSigning.storeFile?.isFile == true) { "Release keystore file does not exist." }
+                check(!releaseSigning.storePassword.isNullOrBlank()) { "Release keystore password is missing." }
+                check(!releaseSigning.keyAlias.isNullOrBlank()) { "Release key alias is missing." }
+                check(!releaseSigning.keyPassword.isNullOrBlank()) { "Release key password is missing." }
+            }
+            // Debug convenience only. Release tasks are checked above and never
+            // silently ship a debug-signed artifact.
+            signingConfig = releaseSigning ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -71,6 +91,9 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -87,7 +110,8 @@ dependencies {
     implementation(libs.androidx.navigation.compose)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
-    implementation("androidx.security:security-crypto:1.0.0")
+    implementation(libs.okhttp)
+    implementation(libs.androidx.security.crypto)
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

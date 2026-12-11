@@ -1,7 +1,7 @@
 package com.antoxa78.bitperfectremote.ui
 
 import android.app.Application
-import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -17,6 +17,8 @@ import com.antoxa78.bitperfectremote.data.OnlineArtwork
 import com.antoxa78.bitperfectremote.data.PlayerStatus
 import com.antoxa78.bitperfectremote.data.QueueItem
 import com.antoxa78.bitperfectremote.data.TrackInfo
+import com.antoxa78.bitperfectremote.data.redactSensitiveMpdText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,7 +57,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val browserClient = MpdClient(readTimeoutMs = 5 * 60 * 1000)
     val libraryClient = MpdLibraryClient(browserClient)
 
-    private val prefs = run {
+    private val prefs: SharedPreferences = run {
         try {
             val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
             EncryptedSharedPreferences.create(
@@ -66,16 +68,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
         } catch (e: Exception) {
-            // Fall back to plain prefs if encrypted store is unavailable (e.g. emulator
-            // without hardware-backed keystore), rather than crashing on startup.
-            application.getSharedPreferences("BitperfectRemotePrefs", Context.MODE_PRIVATE)
+            // Never silently downgrade credentials to plaintext. Keep this session
+            // working in memory when Android Keystore/encrypted preferences are unavailable.
+            InMemorySharedPreferences()
         }
     }
 
-    val savedIp: String get() = prefs.getString("saved_ip", "192.168.1.") ?: "192.168.1."
-    val savedPort: String get() = prefs.getString("saved_port", "6600") ?: "6600"
-    val savedPassword: String get() = prefs.getString("saved_password", "") ?: ""
-    val savedName: String get() = prefs.getString("saved_name", "") ?: ""
+    private fun prefString(key: String, default: String): String = try {
+        prefs.getString(key, default) ?: default
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not read preference $key: ${e.javaClass.simpleName}")
+        default
+    }
+
+    private fun putString(key: String, value: String) {
+        try {
+            prefs.edit().putString(key, value).apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not persist preference $key: ${e.javaClass.simpleName}")
+        }
+    }
+
+    val savedIp: String get() = prefString("saved_ip", "192.168.1.")
+    val savedPort: String get() = prefString("saved_port", "6600")
+    val savedPassword: String get() = prefString("saved_password", "")
+    val savedName: String get() = prefString("saved_name", "")
 
     val serverLabel: String
         get() = savedName.ifBlank { "$savedIp:$savedPort" }
@@ -85,7 +102,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val servers = mutableStateListOf<MpdServer>().apply { addAll(loadServers()) }
 
     private fun loadServers(): List<MpdServer> {
-        val raw = prefs.getString("servers", null) ?: return emptyList()
+        val raw = prefString("servers", "").ifBlank { return emptyList() }
         return try {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
@@ -112,19 +129,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 put("password", s.password)
             })
         }
-        prefs.edit().putString("servers", arr.toString()).apply()
+        putString("servers", arr.toString())
     }
 
     // Ports are stored in canonical numeric form so that MpdServer.key always
-    // matches the "ip:port" key recorded by connect() (which is built from the
-    // parsed Int port).
-    private fun canonicalPort(port: String): String =
-        port.trim().toIntOrNull()?.toString() ?: "6600"
+    // matches the "ip:port" key recorded by connect().
+    private fun parsePort(port: String): Int? =
+        port.trim().toIntOrNull()?.takeIf { it in 1..65535 }
 
     /** Adds a new server, or updates an existing one with the same ip:port. */
-    fun addServer(name: String, ip: String, port: String, password: String) {
-        val server = MpdServer(name.trim(), ip.trim(), canonicalPort(port), password)
-        if (server.ip.isBlank()) return
+    fun addServer(name: String, ip: String, port: String, password: String): Boolean {
+        val parsedPort = parsePort(port) ?: return false
+        val server = MpdServer(name.trim(), ip.trim(), parsedPort.toString(), password)
+        if (server.ip.isBlank()) return false
         val idx = servers.indexOfFirst { it.key == server.key }
         if (idx >= 0) {
             servers[idx] = server
@@ -132,14 +149,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             servers.add(server)
         }
         persistServers()
+        return true
     }
 
-    fun updateServer(key: String, name: String, ip: String, port: String, password: String) {
-        val server = MpdServer(name.trim(), ip.trim(), canonicalPort(port), password)
-        if (server.ip.isBlank()) return
+    fun updateServer(key: String, name: String, ip: String, port: String, password: String): Boolean {
+        val parsedPort = parsePort(port) ?: return false
+        val server = MpdServer(name.trim(), ip.trim(), parsedPort.toString(), password)
+        if (server.ip.isBlank()) return false
         val idx = servers.indexOfFirst { it.key == key }
-        if (idx >= 0) servers[idx] = server
+        if (idx < 0) return false
+        val conflict = servers.withIndex().any { (index, existing) ->
+            index != idx && existing.key == server.key
+        }
+        if (conflict) return false
+        servers[idx] = server
         persistServers()
+        return true
     }
 
     fun removeServer(key: String) {
@@ -150,7 +175,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Connects to a saved server and marks it as the last-used auto-connect target. */
     fun connectToServer(server: MpdServer) {
-        val p = server.port.toIntOrNull() ?: 6600
+        val p = server.port.toIntOrNull()?.takeIf { it in 1..65535 }
+        if (p == null || server.ip.isBlank()) {
+            setCommandError("Invalid saved server address or port")
+            return
+        }
         connect(server.ip, p, server.password, true, server.name)
     }
 
@@ -159,21 +188,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var connPassword = ""
 
     // Theme mode: "system", "dark", "light"
-    var themeMode by mutableStateOf(prefs.getString("theme_mode", "system") ?: "system")
+    var themeMode by mutableStateOf(prefString("theme_mode", "system"))
         private set
 
-    // Accent color key: "blue", "green", "purple", "orange", "red", "teal", "pink", "indigo"
-    var themeColor by mutableStateOf(prefs.getString("theme_color", "blue") ?: "blue")
+    // Accent color key; see accentColorPalette for the authoritative list.
+    var themeColor by mutableStateOf(prefString("theme_color", "blue"))
         private set
 
     fun updateThemeMode(mode: String) {
         themeMode = mode
-        prefs.edit().putString("theme_mode", mode).apply()
+        putString("theme_mode", mode)
     }
 
     fun updateThemeColor(color: String) {
         themeColor = color
-        prefs.edit().putString("theme_color", color).apply()
+        putString("theme_color", color)
     }
 
     private val _isConnected = MutableStateFlow(false)
@@ -208,57 +237,121 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _playlist = MutableStateFlow<List<QueueItem>>(emptyList())
     val playlist: StateFlow<List<QueueItem>> = _playlist.asStateFlow()
 
+    private val _supportedCommands = MutableStateFlow<Set<String>>(emptySet())
+    val supportedCommands: StateFlow<Set<String>> = _supportedCommands.asStateFlow()
+
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private val _commandError = MutableStateFlow<String?>(null)
+    private val _connectionError = MutableStateFlow<String?>(null)
+    private val _serverError = MutableStateFlow<String?>(null)
+
+    private fun publishError() {
+        _errorMessage.value = _commandError.value ?: _connectionError.value ?: _serverError.value
+    }
+
+    private fun setCommandError(message: String) {
+        _commandError.value = redactSensitiveMpdText(message).ifBlank { "Command failed" }
+        publishError()
+    }
+
+    private fun setConnectionError(message: String?) {
+        _connectionError.value = message
+        publishError()
+    }
+
+    private fun setServerError(message: String?) {
+        _serverError.value = message?.ifBlank { null }
+        publishError()
+    }
+
+    /** Lets screens surface validation failures without overwriting connection state. */
+    fun showError(message: String) = setCommandError(message)
+
     private var pollJob: Job? = null
     private var explicitDisconnect = false
+    private var connectionGeneration = 0L
+
+    /** True unless the user explicitly disconnected in this session. */
+    val canAutoReconnect: Boolean get() = !explicitDisconnect
 
     fun connect(host: String, port: Int = 6600, password: String = "", remember: Boolean = true, name: String? = null) {
+        val serverHost = host.trim()
+        if (serverHost.isBlank() || port !in 1..65535) {
+            _commandError.value = null
+            _serverError.value = null
+            setConnectionError("Invalid server address or port")
+            _isConnecting.value = false
+            return
+        }
+
         explicitDisconnect = false
-        connHost = host
+        val attempt = ++connectionGeneration
+        pollJob?.cancel()
+        artJob?.cancel()
+        libraryClient.resetServerCompatibility()
+        connHost = serverHost
         connPort = port
         connPassword = password
-        _activeServerKey.value = "$host:$port"
+        _activeServerKey.value = "$serverHost:$port"
+        _isConnecting.value = true
+        // Until the new server's `commands` list is fetched, show all controls.
+        _supportedCommands.value = emptySet()
+        _commandError.value = null
+        _connectionError.value = null
+        _serverError.value = null
+        publishError()
         if (remember) {
-            val editor = prefs.edit()
-                .putString("saved_ip", host)
-                .putString("saved_port", port.toString())
-                .putString("saved_password", password)
-            if (name != null) {
-                editor.putString("saved_name", name)
-            }
-            editor.apply()
+            putString("saved_ip", serverHost)
+            putString("saved_port", port.toString())
+            putString("saved_password", password)
+            if (name != null) putString("saved_name", name.trim())
             // Auto-connects (name == null) must not blank out a previously saved
             // display name for this server, so fall back to the stored one.
-            val existingName = servers.firstOrNull { it.key == "$host:$port" }?.name
-            addServer(name ?: existingName ?: "", host, port.toString(), password)
+            val existingName = servers.firstOrNull { it.key == "$serverHost:$port" }?.name
+            addServer(name ?: existingName ?: "", serverHost, port.toString(), password)
         }
 
         viewModelScope.launch {
-            _isConnecting.value = true
-            _errorMessage.value = null
-            val success = client.connect(host, port, password)
-            _isConnected.value = success
-            _isConnecting.value = false
-            if (success) {
-                _errorMessage.value = null
-                startPolling(host, port, password)
-            } else {
-                _errorMessage.value = "Failed to connect to $host:$port"
+            try {
+                val success = client.connect(serverHost, port, password)
+                if (attempt != connectionGeneration || explicitDisconnect) return@launch
+                _isConnected.value = success
+                _isConnecting.value = false
+                if (success) {
+                    setConnectionError(null)
+                    startPolling(serverHost, port, password)
+                } else {
+                    setConnectionError("Failed to connect to $serverHost:$port")
+                }
+            } catch (e: CancellationException) {
+                if (attempt == connectionGeneration) _isConnecting.value = false
+                throw e
+            } catch (e: Exception) {
+                if (attempt == connectionGeneration) {
+                    _isConnected.value = false
+                    _isConnecting.value = false
+                    setConnectionError("Failed to connect to $serverHost:$port: ${e.message ?: "unknown error"}")
+                }
             }
         }
     }
 
     fun disconnect() {
         explicitDisconnect = true
+        connectionGeneration++
         pollJob?.cancel()
         artJob?.cancel()
         client.disconnect()
         artClient.disconnect()
         browserClient.disconnect()
         _isConnected.value = false
-        _errorMessage.value = null
+        _isConnecting.value = false
+        _commandError.value = null
+        _connectionError.value = null
+        _serverError.value = null
+        publishError()
     }
 
     /** Ensures the dedicated browser connection is open before a lsinfo call. */
@@ -278,6 +371,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 browserClient.disconnect()
                 val success = browserClient.connect(connHost, connPort, connPassword)
                 if (success) return true
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // retry
             }
@@ -289,8 +384,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun startPolling(host: String, port: Int, password: String) {
         pollJob?.cancel()
         pollJob = viewModelScope.launch {
-            // Clear error immediately upon starting polling on a fresh connection
-            _errorMessage.value = null
+            _connectionError.value = null
+            publishError()
+            _supportedCommands.value = try {
+                client.getAvailableCommands()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emptySet()
+            }
             while (!explicitDisconnect) {
                 if (client.isConnected) {
                     try {
@@ -300,33 +402,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         _currentSong.value = song
                         val pl = client.getPlaylist()
                         _playlist.value = pl
-                        if (_errorMessage.value != null) {
-                            _errorMessage.value = null
-                        }
+                        setServerError(s.serverError)
+                        _connectionError.value = null
+                        publishError()
                         // Trigger artwork fetch asynchronously on a separate connection.
-                        if (song.file.isNotBlank()) {
-                            requestCoverArt(song.file, song.artist, song.title)
-                        }
+                        if (song.file.isNotBlank()) requestCoverArt(song.file, song.artist, song.title)
+                        else requestCoverArt("", song.artist, song.title)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         if (e is java.net.SocketTimeoutException) {
-                            // A socket timeout usually means MPD is busy (e.g. scanning
-                            // a slow external drive on the browser connection), not that
-                            // the connection is genuinely lost. Recover quietly so the
-                            // user isn't spammed with disconnect banners, and abort the
-                            // poll while we rebuild the socket. Only fall back to the
-                            // visible reconnect flow if the quiet recovery fails.
-                            recoverQuietly(host, port, password)
-                            if (client.isConnected) {
-                                continue
-                            }
+                            // Rebuild the socket: any partially read response cannot
+                            // safely share the protocol stream with the next command.
+                            if (recoverQuietly(host, port, password)) continue
                         }
-                        // Real disconnect: connection closed, broken pipe, refused, etc.
                         handleHardDisconnect(host, port, password)
                         return@launch
                     }
                 } else {
                     _isConnected.value = false
-                    _errorMessage.value = "Connection lost. Reconnecting..."
+                    setConnectionError("Connection lost. Reconnecting...")
                     client.disconnect()
                     attemptReconnection(host, port, password)
                     return@launch
@@ -341,25 +436,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // long-running MPD operation (e.g. scanning a slow external drive) can't spin the
     // UI with repeated "Connection lost" messages; a fresh socket also cleanly resets
     // any partially-read MPD protocol stream after a timeout.
-    private suspend fun recoverQuietly(host: String, port: Int, password: String) {
+    private suspend fun recoverQuietly(host: String, port: Int, password: String): Boolean {
         var attempts = 0
-        while (!explicitDisconnect && attempts < 3 && !client.isConnected) {
+        while (!explicitDisconnect && attempts < 3) {
             attempts++
             try {
                 client.disconnect()
-                if (client.connect(host, port, password)) return
+                if (client.connect(host, port, password)) return true
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // retry
+                // Retry only after another complete socket teardown.
             }
-            delay(1500)
+            if (attempts < 3) delay(1500)
         }
+        return false
     }
 
     // A genuine hard disconnect (not a timeout): surface it to the user and drive
     // the full reconnection flow.
     private suspend fun handleHardDisconnect(host: String, port: Int, password: String) {
         _isConnected.value = false
-        _errorMessage.value = "Connection lost. Reconnecting..."
+        setConnectionError("Connection lost. Reconnecting...")
         client.disconnect()
         attemptReconnection(host, port, password)
     }
@@ -367,14 +465,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // Fetches cover art on a dedicated connection + coroutine. Failures here
     // must NEVER affect the main connection state or trigger reconnection.
     private fun requestCoverArt(file: String, artist: String, title: String) {
+        if (file.isBlank()) {
+            lastFetchedArtFile = ""
+            _coverArt.value = null
+            _coverArtUrl.value = null
+            artJob?.cancel()
+            return
+        }
+
         val key = "$file\u0001$artist\u0001$title"
-        if (file.isBlank() || key == lastFetchedArtFile) return
+        if (key == lastFetchedArtFile) return
         lastFetchedArtFile = key
         _coverArt.value = null
         _coverArtUrl.value = null
-        artJob?.cancel()
+        val previousJob = artJob
+        previousJob?.cancel()
         artJob = viewModelScope.launch {
             try {
+                // Let a cancelled read clean up its partial response and release
+                // artClient before a replacement read starts.
+                previousJob?.join()
                 if (file.startsWith("http://") || file.startsWith("https://")) {
                     // Radio stream: resolve the playing track's album art online.
                     var lookupArtist = artist
@@ -387,20 +497,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     val url = OnlineArtwork.resolveTrackArtwork(lookupArtist, lookupTitle)
-                    if (key == lastFetchedArtFile) {
-                        _coverArtUrl.value = url
-                    }
+                    if (key == lastFetchedArtFile) _coverArtUrl.value = url
                 } else {
-                    if (!artClient.isConnected) {
-                        artClient.connect(connHost, connPort, connPassword)
-                    }
+                    if (!artClient.isConnected) artClient.connect(connHost, connPort, connPassword)
                     val art = artClient.getAlbumArt(file)
-                    if (key == lastFetchedArtFile) {
-                        _coverArt.value = art
-                    }
+                    if (key == lastFetchedArtFile) _coverArt.value = art
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // Ignore artwork failures entirely - they must not trigger reconnects.
+                // Artwork failures are isolated from playback and connection health.
             }
         }
     }
@@ -411,22 +517,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             attempts++
             delay(3000)
             try {
-                // Ensure any previous broken socket is cleaned up before reconnecting
                 client.disconnect()
                 val success = client.connect(host, port, password)
                 if (success) {
                     _isConnected.value = true
-                    _errorMessage.value = null
+                    setConnectionError(null)
                     startPolling(host, port, password)
                     return
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // retry
+                // Retry after complete socket teardown.
             }
         }
-        if (!explicitDisconnect && !client.isConnected) {
-            _errorMessage.value = "Reconnection failed. Please check connection."
-        }
+        if (!explicitDisconnect && !client.isConnected) setConnectionError("Reconnection failed. Please check connection.")
     }
 
     private inline fun safeAction(crossinline action: suspend () -> Unit) {
@@ -434,25 +539,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 action()
                 refresh()
+                _commandError.value = null
+                publishError()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                val msg = e.message ?: ""
-                if (msg.contains("closed", true) || 
-                    msg.contains("Not connected", true) ||
-                    msg.contains("Broken pipe", true) ||
-                    msg.contains("Connection", true)) {
+                val msg = e.message ?: e.javaClass.simpleName
+                if (isConnectionFailure(e)) {
                     _isConnected.value = false
-                    _errorMessage.value = "Connection lost. Reconnecting..."
+                    setConnectionError("Connection lost. Reconnecting...")
                     client.disconnect()
                     // Use the actually-connected endpoint (not prefs, which may be
                     // stale when "remember" was unchecked).
-                    val h = connHost.ifBlank { savedIp }
-                    val p = if (connPort > 0) connPort else savedPort.toIntOrNull() ?: 6600
+                    val h = connHost.ifBlank { savedIp }.ifBlank { return@launch }
+                    val p = connPort.takeIf { it in 1..65535 }
+                        ?: savedPort.toIntOrNull()?.takeIf { it in 1..65535 }
+                        ?: return@launch
                     attemptReconnection(h, p, connPassword)
                 } else {
-                    _errorMessage.value = msg
+                    setCommandError(msg)
                 }
             }
         }
+    }
+
+    private fun isConnectionFailure(e: Exception): Boolean {
+        if (e is com.antoxa78.bitperfectremote.data.MpdCommandException) return false
+        if (e is java.io.IOException) return true
+        return e is IllegalStateException && e.message?.contains("Not connected", ignoreCase = true) == true
     }
 
     fun togglePlayPause() {
@@ -474,22 +588,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun previous() {
-        safeAction {
-            client.previous()
-        }
+        safeAction { client.previous() }
+    }
+
+    fun stop() {
+        safeAction { client.stop() }
     }
 
     fun setVolume(vol: Int) {
+        val target = vol.coerceIn(0, 100)
         safeAction {
-            client.setVolume(vol)
-            _status.value = _status.value.copy(volume = vol)
+            client.setVolume(target)
+            _status.value = _status.value.copy(volume = target)
         }
     }
 
     fun seek(pos: Float) {
-        safeAction {
-            client.seek(pos)
-        }
+        val target = if (pos.isFinite()) pos.coerceAtLeast(0f) else 0f
+        safeAction { client.seek(target) }
     }
 
     fun playId(id: String) {
@@ -508,11 +624,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         safeAction {
             try {
                 client.deleteId(id)
-            } catch (e: Exception) {
-                Log.w(TAG, "deleteid $id failed (${e.message}); retrying as delete $pos")
-                client.deletePos(pos)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: com.antoxa78.bitperfectremote.data.MpdCommandException) {
+                // Only BitPerfect's known currently-playing restriction (ACK 52)
+                // justifies retrying by stable current position. Other server
+                // rejections are real errors, not connection loss or permission to retry.
+                if (e.errorCode != 52) throw e
+                Log.w(TAG, "deleteid rejected for currently playing song; retrying by position")
+                client.deletePos(pos.coerceAtLeast(0))
             }
         }
+    }
+
+    fun clearQueue() { safeAction { client.clear() } }
+
+    fun moveInQueue(id: String, targetPos: Int) {
+        safeAction { client.moveId(id, targetPos.coerceAtLeast(0)) }
     }
 
     fun toggleRepeat() {
@@ -533,20 +661,112 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun toggleSingle() {
+        val newSingle = !_status.value.single
+        safeAction {
+            client.setSingle(newSingle)
+            _status.value = _status.value.copy(single = newSingle)
+        }
+    }
+
+    fun toggleConsume() {
+        val newConsume = !_status.value.consume
+        safeAction {
+            client.setConsume(newConsume)
+            _status.value = _status.value.copy(consume = newConsume)
+        }
+    }
+
+    override fun onCleared() {
+        disconnect()
+        super.onCleared()
+    }
+
     private suspend fun refresh() {
         try {
-            _status.value = client.getStatus()
+            val s = client.getStatus()
+            _status.value = s
             val song = client.getCurrentSong()
             _currentSong.value = song
             _playlist.value = client.getPlaylist()
-            if (_errorMessage.value != null) {
-                _errorMessage.value = null
-            }
-            if (song.file.isNotBlank()) {
-                requestCoverArt(song.file, song.artist, song.title)
-            }
+            setServerError(s.serverError)
+            _connectionError.value = null
+            publishError()
+            if (song.file.isNotBlank()) requestCoverArt(song.file, song.artist, song.title)
+            else requestCoverArt("", song.artist, song.title)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            // ignore
+            // The explicitly requested action has already succeeded; status refresh
+            // failures are surfaced by polling/reconnect rather than hidden silently.
+            Log.w(TAG, "Could not refresh status after command: ${e.javaClass.simpleName}")
+            throw e
+        }
+    }
+}
+
+/** Session-only fallback used when Android Keystore/encrypted preferences cannot start. */
+private class InMemorySharedPreferences : SharedPreferences {
+    private val values = mutableMapOf<String, Any?>()
+    private val listeners = mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+    override fun getAll(): MutableMap<String, *> = HashMap(values)
+    override fun getString(key: String, defValue: String?): String? = values[key] as? String ?: defValue
+    @Suppress("UNCHECKED_CAST")
+    override fun getStringSet(key: String, defValues: Set<String>?): Set<String>? =
+        (values[key] as? Set<String>)?.toSet() ?: defValues
+    override fun getInt(key: String, defValue: Int): Int = values[key] as? Int ?: defValue
+    override fun getLong(key: String, defValue: Long): Long = values[key] as? Long ?: defValue
+    override fun getFloat(key: String, defValue: Float): Float = values[key] as? Float ?: defValue
+    override fun getBoolean(key: String, defValue: Boolean): Boolean = values[key] as? Boolean ?: defValue
+    override fun contains(key: String): Boolean = values.containsKey(key)
+    override fun edit(): SharedPreferences.Editor = MemoryEditor()
+    override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        listeners.add(listener)
+    }
+    override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        listeners.remove(listener)
+    }
+
+    private inner class MemoryEditor : SharedPreferences.Editor {
+        private val updates = mutableMapOf<String, Any?>()
+        private val removals = mutableSetOf<String>()
+        private var clearAll = false
+
+        override fun putString(key: String, value: String?): SharedPreferences.Editor = apply { updates[key] = value }
+        override fun putStringSet(key: String, value: Set<String>?): SharedPreferences.Editor =
+            apply { updates[key] = value?.toSet() }
+        override fun putInt(key: String, value: Int): SharedPreferences.Editor = apply { updates[key] = value }
+        override fun putLong(key: String, value: Long): SharedPreferences.Editor = apply { updates[key] = value }
+        override fun putFloat(key: String, value: Float): SharedPreferences.Editor = apply { updates[key] = value }
+        override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor = apply { updates[key] = value }
+        override fun remove(key: String): SharedPreferences.Editor = apply {
+            updates.remove(key)
+            removals.add(key)
+        }
+        override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+        override fun commit(): Boolean { applyChanges(); return true }
+        override fun apply() = applyChanges()
+
+        private fun applyChanges() {
+            val changed = mutableSetOf<String>()
+            if (clearAll) {
+                changed.addAll(values.keys)
+                values.clear()
+            }
+            for (key in removals) if (values.remove(key) != null) changed.add(key)
+            for ((key, value) in updates) {
+                if (value == null) {
+                    if (values.remove(key) != null) changed.add(key)
+                } else {
+                    values[key] = value
+                    changed.add(key)
+                }
+            }
+            updates.clear()
+            removals.clear()
+            clearAll = false
+            for (key in changed) listeners.forEach { it.onSharedPreferenceChanged(this@InMemorySharedPreferences, key) }
         }
     }
 }

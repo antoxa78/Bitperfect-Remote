@@ -60,7 +60,7 @@ fun SettingsScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
 
     // Show "saved" only once the connection actually succeeds, not immediately on click.
-    LaunchedEffect(isConnected) {
+    LaunchedEffect(isConnected, connectRequested) {
         if (connectRequested && isConnected) {
             savedMessage = "Server saved and connected."
             connectRequested = false
@@ -84,12 +84,21 @@ fun SettingsScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
             savedMessage = "Please enter a Player IP Address"
             return
         }
-        val p = port.toIntOrNull() ?: 6600
-        if (editingKey != null) {
-            viewModel.updateServer(editingKey!!, serverName, ipAddress, port, password)
-            editingKey = null
+        val p = port.toIntOrNull()?.takeIf { it in 1..65535 }
+        if (p == null) {
+            savedMessage = "Enter a port from 1 to 65535"
+            return
+        }
+        val saved = if (editingKey != null) {
+            val result = viewModel.updateServer(editingKey!!, serverName, ipAddress, port, password)
+            if (result) editingKey = null
+            result
         } else {
             viewModel.addServer(serverName, ipAddress, port, password)
+        }
+        if (!saved) {
+            savedMessage = "Could not save server; check address, port, and duplicate servers"
+            return
         }
         connectRequested = true
         viewModel.connect(ipAddress.trim(), p, password, true, serverName.trim())

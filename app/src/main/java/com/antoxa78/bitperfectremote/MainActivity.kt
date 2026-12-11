@@ -1,8 +1,12 @@
 package com.antoxa78.bitperfectremote
 
+import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -14,9 +18,9 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.antoxa78.bitperfectremote.ui.PlayerViewModel
 import com.antoxa78.bitperfectremote.ui.accentColor
@@ -32,17 +36,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             val viewModel: PlayerViewModel = viewModel()
+            val requestLocalNetworkPermission = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { /* ON_RESUME checks permission and canAutoReconnect before reconnecting. */ }
             val isDarkTheme = when (viewModel.themeMode) {
                 "dark" -> true
                 "light" -> false
                 else -> isSystemInDarkTheme()
             }
 
-            // Auto-connect on startup if saved address exists
+            // Auto-connect on startup if saved address exists. Android 17 first
+            // requires permission to communicate with local-network devices.
             LaunchedEffect(Unit) {
-                if (viewModel.savedIp.isNotBlank() && viewModel.savedIp != "192.168.1.") {
-                    val p = viewModel.savedPort.toIntOrNull() ?: 6600
-                    viewModel.connect(viewModel.savedIp, p, viewModel.savedPassword, true)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+                    requestLocalNetworkPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                } else {
+                    autoConnectSavedServer(viewModel)
                 }
             }
 
@@ -50,13 +59,7 @@ class MainActivity : ComponentActivity() {
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) {
-                        if (!viewModel.isConnected.value && !viewModel.isConnecting.value &&
-                            viewModel.savedIp.isNotBlank() && viewModel.savedIp != "192.168.1.") {
-                            val p = viewModel.savedPort.toIntOrNull() ?: 6600
-                            viewModel.connect(viewModel.savedIp, p, viewModel.savedPassword, true)
-                        }
-                    }
+                    if (event == Lifecycle.Event.ON_RESUME) autoConnectSavedServer(viewModel)
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose {
@@ -177,6 +180,18 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+private fun MainActivity.autoConnectSavedServer(viewModel: PlayerViewModel) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN &&
+        checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != android.content.pm.PackageManager.PERMISSION_GRANTED
+    ) return
+    if (!viewModel.canAutoReconnect ||
+        viewModel.isConnected.value || viewModel.isConnecting.value ||
+        viewModel.savedIp.isBlank() || viewModel.savedIp == "192.168.1."
+    ) return
+    val p = viewModel.savedPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: return
+    viewModel.connect(viewModel.savedIp, p, viewModel.savedPassword, true)
 }
 
 private fun Color.blendWith(other: Color, ratio: Float): Color {

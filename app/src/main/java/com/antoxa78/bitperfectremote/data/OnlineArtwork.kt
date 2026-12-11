@@ -1,11 +1,20 @@
 package com.antoxa78.bitperfectremote.data
 
 import android.util.Log
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
+import com.antoxa78.bitperfectremote.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * Resolves album artwork for internet radio streams. MPD's `albumart`/`readpicture`
@@ -18,91 +27,145 @@ object OnlineArtwork {
 
     private const val TIMEOUT_MS = 5000
 
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+        .readTimeout(TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+        .callTimeout((TIMEOUT_MS * 2).toLong(), TimeUnit.MILLISECONDS)
+        .build()
+
     suspend fun resolveTrackArtwork(artist: String, title: String): String? = withContext(Dispatchers.IO) {
-        if (title.isBlank()) return@withContext null
+        if (title.isBlank() || title == "Unknown Title") return@withContext null
         try {
             deezerArtwork(artist, title) ?: itunesArtwork(artist, title)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to resolve artwork", e)
+            Log.e(TAG, "Failed to resolve artwork: ${e.javaClass.simpleName}")
             null
         }
     }
 
-    private fun deezerArtwork(artist: String, title: String): String? {
+    private fun escapeSearchValue(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    private suspend fun deezerArtwork(artist: String, title: String): String? {
         val rawQuery = buildString {
             append("track:\"")
-            append(title)
+            append(escapeSearchValue(title))
             append("\"")
-            if (artist.isNotBlank()) {
+            if (artist.isNotBlank() && artist != "Unknown Artist") {
                 append(" artist:\"")
-                append(artist)
+                append(escapeSearchValue(artist))
                 append("\"")
             }
         }
         val url = "https://api.deezer.com/search?q=${URLEncoder.encode(rawQuery, "UTF-8")}&limit=1"
         val body = httpGet(url) ?: return null
-        return jsonString(body, "cover_big") ?: jsonString(body, "cover_medium")
+        return jsonString(body, "cover_big")?.takeIf { it.isNotBlank() }
+            ?: jsonString(body, "cover_medium")?.takeIf { it.isNotBlank() }
     }
 
-    private fun itunesArtwork(artist: String, title: String): String? {
-        val raw = if (artist.isBlank()) title else "$artist $title"
+    private suspend fun itunesArtwork(artist: String, title: String): String? {
+        val effectiveArtist = artist.takeUnless { it.isBlank() || it == "Unknown Artist" }
+        val raw = if (effectiveArtist == null) title else "$effectiveArtist $title"
         val term = URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
         val url = "https://itunes.apple.com/search?term=$term&entity=song&media=music&limit=1"
         val body = httpGet(url) ?: return null
-        val art = jsonString(body, "artworkUrl100") ?: return null
+        val art = jsonString(body, "artworkUrl100")?.takeIf { it.isNotBlank() } ?: return null
         // iTunes serves artwork at the size encoded in the URL path; upscale to 600x600.
         return art.replace("100x100bb", "600x600bb")
     }
 
-    private fun httpGet(url: String): String? {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        try {
-            conn.connectTimeout = TIMEOUT_MS
-            conn.readTimeout = TIMEOUT_MS
-            conn.setRequestProperty("User-Agent", "BitperfectRemote/1.1")
-            conn.instanceFollowRedirects = true
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
-            return conn.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            conn.disconnect()
-        }
+    internal suspend fun httpGet(url: String): String? = suspendCancellableCoroutine { continuation ->
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "BitperfectRemote/${BuildConfig.VERSION_NAME}")
+            .build()
+        val call = httpClient.newCall(request)
+
+        continuation.invokeOnCancellation { call.cancel() }
+
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) continuation.resume(null)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use { r ->
+                        val body = if (r.isSuccessful) r.body?.string() else null
+                        if (continuation.isActive) continuation.resume(body)
+                    }
+                } catch (e: CancellationException) {
+                    // The caller cancelled; `invokeOnCancellation` cancelled the call.
+                } catch (e: Exception) {
+                    if (continuation.isActive) continuation.resume(null)
+                }
+            }
+        })
     }
 
-    // Minimal JSON string-value extractor: returns the first value of `"key": "value"`.
-    private fun jsonString(json: String, key: String): String? {
-        val keyIdx = json.indexOf("\"$key\":")
-        if (keyIdx < 0) return null
-        val start = json.indexOf('"', keyIdx + key.length + 2)
-        if (start < 0) return null
+    // JSON string-value extractor: returns the first value of `"key": "value"`.
+    // Returns null for absent keys and for keys whose value is null/non-string.
+    internal fun jsonString(json: String, key: String): String? {
+        var i = 0
+        while (i < json.length) {
+            if (json[i] != '"') { i++; continue }
+            val parsedKey = readJsonString(json, i) ?: return null
+            var afterKey = parsedKey.second + 1
+            afterKey = skipWhitespace(json, afterKey)
+            if (afterKey >= json.length || json[afterKey] != ':') {
+                i = parsedKey.second + 1
+                continue
+            }
+            if (parsedKey.first != key) { i = parsedKey.second + 1; continue }
+            val valueStart = skipWhitespace(json, afterKey + 1)
+            if (valueStart >= json.length || json[valueStart] != '"') return null
+            return readJsonString(json, valueStart)?.first
+        }
+        return null
+    }
+
+    private fun skipWhitespace(json: String, start: Int): Int {
+        var i = start
+        while (i < json.length && json[i].isWhitespace()) i++
+        return i
+    }
+
+    /** Reads a JSON string beginning at [start], returning content and closing-quote index. */
+    private fun readJsonString(json: String, start: Int): Pair<String, Int>? {
+        if (start >= json.length || json[start] != '"') return null
         val sb = StringBuilder()
         var i = start + 1
         while (i < json.length) {
             val c = json[i]
-            if (c == '\\' && i + 1 < json.length) {
+            if (c == '"') return Pair(sb.toString(), i)
+            if (c == '\\') {
+                if (i + 1 >= json.length) return null
                 when (val n = json[i + 1]) {
                     'u' -> {
-                        // substring(i+2, i+6) needs indices i+2..i+5, so i+5 must be valid,
-                        // i.e. i+6 <= json.length (the original i+6 < json.length was off by one).
-                        if (i + 6 <= json.length) {
-                            val hex = json.substring(i + 2, i + 6).toIntOrNull(16)
-                            sb.append(hex?.toChar() ?: '?')
-                        }
+                        if (i + 6 > json.length) return null
+                        val hex = json.substring(i + 2, i + 6).toIntOrNull(16)
+                        sb.append(hex?.toChar() ?: '?')
                         i += 6
+                        continue
                     }
-                    'n' -> { sb.append('\n'); i += 2 }
-                    't' -> { sb.append('\t'); i += 2 }
-                    'r' -> { sb.append('\r'); i += 2 }
-                    '/' -> { sb.append('/'); i += 2 }
-                    '"' -> { sb.append('"'); i += 2 }
-                    '\\' -> { sb.append('\\'); i += 2 }
-                    else -> { sb.append(n); i += 2 }
+                    'n' -> sb.append('\n')
+                    't' -> sb.append('\t')
+                    'r' -> sb.append('\r')
+                    'b' -> sb.append('\b')
+                    'f' -> sb.append('\u000C')
+                    '/' -> sb.append('/')
+                    '"' -> sb.append('"')
+                    '\\' -> sb.append('\\')
+                    else -> sb.append(n)
                 }
+                i += 2
                 continue
             }
-            if (c == '"') break
             sb.append(c)
             i++
         }
-        return sb.toString()
+        return null
     }
 }

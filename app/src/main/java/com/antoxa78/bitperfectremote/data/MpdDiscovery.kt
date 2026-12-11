@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -16,6 +17,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import android.net.wifi.WifiManager
+import kotlin.coroutines.resume
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -52,6 +58,7 @@ class MpdDiscovery(context: Context) {
     private val appContext = context.applicationContext
     private val nsdManager =
         appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val resolveMutex = Mutex()
 
     /**
      * Emits an updated, deduplicated list whenever a server is found. The flow
@@ -68,8 +75,12 @@ class MpdDiscovery(context: Context) {
             trySend(sortedServers(found))
         }
 
+        fun remove(key: String) {
+            if (found.remove(key) != null) trySend(sortedServers(found))
+        }
+
         val mdnsJob = launch(Dispatchers.IO) {
-            discoverViaMdns().collect { record(it) }
+            discoverViaMdns(::remove).collect { record(it) }
         }
         val scanJob = launch(Dispatchers.IO) {
             scanLocalNetwork(::record)
@@ -89,38 +100,56 @@ class MpdDiscovery(context: Context) {
         )
 
     @Suppress("DEPRECATION")
-    private fun discoverViaMdns(): Flow<DiscoveredMpdServer> = callbackFlow {
+    private fun discoverViaMdns(onRemoved: (String) -> Unit): Flow<DiscoveredMpdServer> = callbackFlow {
         val nsd = nsdManager ?: run {
             close()
             return@callbackFlow
         }
 
+        val multicastLock = try {
+            (appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                ?.createMulticastLock("BitperfectRemoteMpdDiscovery")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+        } catch (_: Exception) {
+            null
+        }
+
+        val resolvedKeysByName = ConcurrentHashMap<String, String>()
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(serviceType: String) = Unit
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                try {
-                    nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-
-                        override fun onServiceResolved(resolved: NsdServiceInfo) {
-                            val host = resolvedHost(resolved) ?: return
-                            trySend(
-                                DiscoveredMpdServer(
-                                    name = resolved.serviceName.orEmpty(),
-                                    host = host,
-                                    port = resolved.port.takeIf { it in 1..65535 } ?: DEFAULT_MPD_PORT,
-                                    viaMdns = true
-                                )
-                            )
+                launch(Dispatchers.IO) {
+                    resolveMutex.withLock {
+                        val resolved = try {
+                            resolveOne(nsd, serviceInfo) ?: return@withLock
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Discovery is best-effort; the subnet scan is the fallback.
+                            return@withLock
                         }
-                    })
-                } catch (_: Exception) {
-                    // Discovery is best-effort; the subnet scan is the fallback.
+                        val host = resolvedHost(resolved) ?: return@withLock
+                        val server = DiscoveredMpdServer(
+                            name = resolved.serviceName.orEmpty(),
+                            host = host,
+                            port = resolved.port.takeIf { it in 1..65535 } ?: DEFAULT_MPD_PORT,
+                            viaMdns = true
+                        )
+                        resolvedKeysByName[server.name] = server.key
+                        trySend(server)
+                    }
                 }
             }
 
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                val serviceName = serviceInfo.serviceName.orEmpty()
+                val key = resolvedKeysByName.remove(serviceName) ?: return
+                onRemoved(key)
+            }
             override fun onDiscoveryStopped(serviceType: String) { close() }
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { close() }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { close() }
@@ -129,6 +158,7 @@ class MpdDiscovery(context: Context) {
         try {
             nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (_: Exception) {
+            multicastLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
             close()
             return@callbackFlow
         }
@@ -141,6 +171,68 @@ class MpdDiscovery(context: Context) {
         awaitClose {
             timeoutJob.cancel()
             runCatching { nsd.stopServiceDiscovery(listener) }
+            multicastLock?.let { lock ->
+                runCatching { if (lock.isHeld) lock.release() }
+            }
+        }
+    }
+
+    private suspend fun resolveOne(
+        nsd: NsdManager,
+        serviceInfo: NsdServiceInfo
+    ): NsdServiceInfo? {
+        val canUseServiceInfoCallbacks = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            android.os.ext.SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) >= 22
+        return if (canUseServiceInfoCallbacks) resolveOneModern(nsd, serviceInfo)
+        else resolveOneLegacy(nsd, serviceInfo)
+    }
+
+    @android.annotation.SuppressLint("NewApi") // Caller checks SDK + T-extensions before dispatch.
+    private suspend fun resolveOneModern(
+        nsd: NsdManager,
+        serviceInfo: NsdServiceInfo
+    ): NsdServiceInfo? = suspendCancellableCoroutine { continuation ->
+        lateinit var callback: NsdManager.ServiceInfoCallback
+        fun complete(resolved: NsdServiceInfo?) {
+            if (continuation.isActive) continuation.resume(resolved)
+            runCatching { nsd.unregisterServiceInfoCallback(callback) }
+        }
+        callback = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = complete(null)
+            override fun onServiceInfoCallbackUnregistered() = Unit
+            override fun onServiceLost() = complete(null)
+            override fun onServiceUpdated(resolved: NsdServiceInfo) = complete(resolved)
+        }
+        try {
+            nsd.registerServiceInfoCallback(serviceInfo, Runnable::run, callback)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (continuation.isActive) continuation.resume(null)
+        }
+        continuation.invokeOnCancellation { runCatching { nsd.unregisterServiceInfoCallback(callback) } }
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun resolveOneLegacy(
+        nsd: NsdManager,
+        serviceInfo: NsdServiceInfo
+    ): NsdServiceInfo? = suspendCancellableCoroutine { continuation ->
+        val listener = object : NsdManager.ResolveListener {
+            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                if (continuation.isActive) continuation.resume(null)
+            }
+
+            override fun onServiceResolved(resolved: NsdServiceInfo) {
+                if (continuation.isActive) continuation.resume(resolved)
+            }
+        }
+        try {
+            nsd.resolveService(serviceInfo, listener)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (continuation.isActive) continuation.resume(null)
         }
     }
 
@@ -187,6 +279,8 @@ class MpdDiscovery(context: Context) {
             socket.connect(InetSocketAddress(host, DEFAULT_MPD_PORT), SCAN_CONNECT_TIMEOUT_MS)
             socket.soTimeout = SCAN_READ_TIMEOUT_MS
             socket.getInputStream().bufferedReader().readLine()?.startsWith("OK MPD") == true
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             false
         } finally {

@@ -1,21 +1,50 @@
 package com.antoxa78.bitperfectremote.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Raised when the player cannot expand a playlist file that the browser listed. */
 class PlaylistNotReadableException(message: String) : Exception(message)
 
 class MpdLibraryClient(private val client: MpdClient) {
+    /** Serializes compound queue edits inside this app instance. */
+    private val queueMutex = Mutex()
 
-    // The Bitperfect MPD server rejects relative paths ("relative paths not supported").
-    // Always send absolute path arguments. Scheme URIs (smb://, http(s)://, content://)
-    // are already absolute and must not gain a leading slash.
+    /** Reset server-specific path detection when connecting to a different player. */
+    fun resetServerCompatibility() { preferAbsolutePaths = true }
+
+    // BitPerfect rejects relative paths; stock MPD rejects a leading `/` for
+    // music-directory paths. Try BitPerfect's absolute form first, then remember
+    // a stock-MPD server after a permission rejection. Scheme URIs remain intact.
+    private var preferAbsolutePaths = true
+
     private fun toAbsolutePath(path: String): String {
         val trimmed = path.trim()
         if (trimmed.isEmpty()) return trimmed
         if (trimmed.contains("://")) return trimmed
-        return if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+        if (trimmed.startsWith("/")) {
+            return if (preferAbsolutePaths) trimmed else trimmed.removePrefix("/")
+        }
+        return if (preferAbsolutePaths) "/$trimmed" else trimmed
+    }
+
+    private fun toRelativePath(path: String): String {
+        val trimmed = path.trim()
+        if (trimmed.contains("://")) return trimmed
+        return trimmed.removePrefix("/")
+    }
+
+    /** Joins a directory returned by `listfiles`, which uses directory-relative names. */
+    private fun childPath(directory: String, returnedName: String): String {
+        if (returnedName.isBlank()) return returnedName
+        if (returnedName.contains("://") || returnedName.startsWith("/")) return returnedName
+        if (directory.isBlank()) return returnedName
+        val prefix = directory.trimEnd('/') + "/"
+        if (returnedName.startsWith(prefix)) return returnedName
+        return prefix + returnedName.removePrefix("./")
     }
 
     // "load" is the only command that expands a playlist into queue entries, but MPD can
@@ -27,7 +56,7 @@ class MpdLibraryClient(private val client: MpdClient) {
     // limitation it is instead of letting the raw protocol line reach the user.
     private suspend fun loadPlaylist(name: String) {
         try {
-            client.sendCommand("load \"$name\"")
+            client.sendCommand("load ${mpdQuote(name)}")
         } catch (e: MpdCommandException) {
             if (e.isNoSuchFile && name.contains("://")) {
                 throw PlaylistNotReadableException(
@@ -39,9 +68,24 @@ class MpdLibraryClient(private val client: MpdClient) {
     }
 
     suspend fun lsinfo(path: String = ""): List<BrowseEntry> = withContext(Dispatchers.IO) {
-        val absPath = toAbsolutePath(path)
-        val cmd = if (absPath.isEmpty()) "lsinfo" else "lsinfo \"$absPath\""
-        val lines = client.sendCommand(cmd)
+        var absPath = toAbsolutePath(path)
+        val lines = if (absPath.isEmpty()) {
+            client.sendCommand("lsinfo")
+        } else {
+            try {
+                client.sendCommand("lsinfo ${mpdQuote(absPath)}")
+            } catch (e: MpdCommandException) {
+                val permissionRejected = e.errorCode == 4 ||
+                    e.reason.contains("access denied", ignoreCase = true)
+                if (!preferAbsolutePaths || !permissionRejected || path.trim().contains("://")) throw e
+                // Stock MPD uses paths relative to music_directory; BitPerfect
+                // uses absolute music-directory paths. Remember which was accepted.
+                preferAbsolutePaths = false
+                absPath = toRelativePath(path)
+                if (absPath.isEmpty()) client.sendCommand("lsinfo")
+                else client.sendCommand("lsinfo ${mpdQuote(absPath)}")
+            }
+        }
 
         val entries = mutableListOf<BrowseEntry>()
         var currFile = ""
@@ -103,10 +147,12 @@ class MpdLibraryClient(private val client: MpdClient) {
     // database-backed lsinfo, returns every file on disk -- and keeps only the cue
     // sheets, the one kind of music document MPD deliberately omits from the database.
     private suspend fun listCueSheets(absPath: String): List<BrowseEntry> {
-        val cmd = if (absPath.isEmpty()) "listfiles" else "listfiles \"$absPath\""
+        val cmd = if (absPath.isEmpty()) "listfiles" else "listfiles ${mpdQuote(absPath)}"
         val lines = try {
             client.sendCommand(cmd)
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MpdCommandException) {
             // The server may not implement listfiles. The lsinfo listing above already
             // succeeded, so browsing must continue without the extra cue sheets.
             emptyList()
@@ -117,9 +163,10 @@ class MpdLibraryClient(private val client: MpdClient) {
         var isDirectory = false
         fun flush() {
             if (currFile.isNotEmpty() && !isDirectory && isCueSheetPath(currFile)) {
+                val fullPath = childPath(absPath, currFile)
                 cueSheets.add(
                     BrowseEntry(
-                        currFile,
+                        fullPath,
                         currFile.substringAfterLast('/'),
                         "",
                         "",
@@ -159,10 +206,14 @@ class MpdLibraryClient(private val client: MpdClient) {
      * bare name, so they must not be turned into a path the way song URIs are.
      */
     suspend fun addUri(uri: String, storedPlaylist: Boolean = false) = withContext(Dispatchers.IO) {
+        queueMutex.withLock { addUriUnlocked(uri, storedPlaylist) }
+    }
+
+    private suspend fun addUriUnlocked(uri: String, storedPlaylist: Boolean) {
         when {
             storedPlaylist -> loadPlaylist(uri)
             isPlaylistFilePath(uri) -> loadPlaylist(toAbsolutePath(uri))
-            else -> client.sendCommand("add \"${toAbsolutePath(uri)}\"")
+            else -> client.sendCommand("add ${mpdQuote(toAbsolutePath(uri))}")
         }
     }
 
@@ -182,20 +233,35 @@ class MpdLibraryClient(private val client: MpdClient) {
         replace: Boolean,
         storedPlaylist: Boolean = false
     ) = withContext(Dispatchers.IO) {
-        val previous = if (replace) client.getQueueSnapshot() else emptyList()
-        addUri(uri, storedPlaylist)
-        if (replace) {
-            if (previous.isNotEmpty()) {
+        queueMutex.withLock {
+            val previous = if (replace) client.getQueueSnapshot() else emptyList()
+            addUriUnlocked(uri, storedPlaylist)
+            if (replace) {
                 val current = client.getQueueSnapshot()
                 val appended = current.size > previous.size &&
                     current.subList(0, previous.size) == previous
                 if (appended) {
-                    client.deleteRange(0, previous.size)
+                    try {
+                        client.deleteRange(0, previous.size)
+                    } catch (e: Exception) {
+                        // If no old entry was removed, roll back only the entries this
+                        // call verifiably appended. Once server-side removal has begun,
+                        // full restoration requires server transactional support.
+                        try {
+                            val currentNow = client.getQueueSnapshot()
+                            if (currentNow == current) client.deleteRange(previous.size, current.size)
+                        } catch (_: Exception) {
+                            // Preserve the original failure; reconciliation must not hide it.
+                        }
+                        throw e
+                    }
                 }
+                // Never start an unchanged (for example, empty) queue. Only start
+                // playback after verified new entries or an observed replacement.
+                val shouldPlay = current.isNotEmpty() && (appended || current != previous)
+                if (shouldPlay) client.play()
+                // Add to Playlist (replace=false) remains silent and non-interrupting.
             }
-            // Only start playback when replacing the queue; "Add to Playlist" (replace=false)
-            // should queue silently without interrupting or starting playback.
-            client.play()
         }
     }
 }

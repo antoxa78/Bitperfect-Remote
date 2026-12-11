@@ -1,6 +1,7 @@
 package com.antoxa78.bitperfectremote.ui.screens
 
 import androidx.activity.compose.BackHandler
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -9,7 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,7 +32,11 @@ import com.antoxa78.bitperfectremote.ui.smbLabel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private fun normalizePath(path: String): String = path.trim().trimEnd('/')
+private fun normalizePath(path: String): String {
+    val trimmed = path.trim()
+    if (trimmed.endsWith("://")) return trimmed
+    return trimmed.trimEnd('/')
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -82,8 +87,10 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
             try {
                 libraryClient.loadFolderToQueue(currentPath, replace)
                 snackbarMessage = if (replace) "Replaced playlist" else "Added to playlist"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                snackbarMessage = "Failed: ${e.message}"
+                snackbarMessage = "Failed: ${e.message ?: e.javaClass.simpleName}"
             } finally {
                 isBusy = false
             }
@@ -106,13 +113,15 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                 loaded
             }
             loadError = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: MpdCommandException) {
             // The server refused the listing: it is connected, so show the reason as-is
             // instead of treating this as a lost connection.
             entries = emptyList()
             loadError = e.reason
         } catch (e: Exception) {
-            if (e.message?.contains("closed", true) == true || e.message?.contains("Connection", true) == true) {
+            if (e is java.io.IOException || e.message?.contains("Not connected", true) == true) {
                 scope.launch {
                     if (viewModel.reconnectBrowser()) {
                         reloadTick++
@@ -354,8 +363,10 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                                 try {
                                                     libraryClient.addUri(entry.file, entry.isStoredPlaylist)
                                                     snackbarMessage = "Added to queue"
+                                                } catch (e: CancellationException) {
+                                                    throw e
                                                 } catch (e: Exception) {
-                                                    snackbarMessage = "Add failed: ${e.message}"
+                                                    snackbarMessage = "Add failed: ${e.message ?: e.javaClass.simpleName}"
                                                 } finally {
                                                     addingFile = null
                                                 }
@@ -385,8 +396,10 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                                 try {
                                                     libraryClient.loadFolderToQueue(entry.file, replace = true, storedPlaylist = entry.isStoredPlaylist)
                                                     snackbarMessage = "Playing ${entry.title}"
+                                                } catch (e: CancellationException) {
+                                                    throw e
                                                 } catch (e: Exception) {
-                                                    snackbarMessage = "Failed: ${e.message}"
+                                                    snackbarMessage = "Failed: ${e.message ?: e.javaClass.simpleName}"
                                                 } finally {
                                                     addingFile = null
                                                 }
@@ -398,7 +411,7 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                     }
                                 )
                             )
-                            Divider()
+                            HorizontalDivider()
                         }
                     }
                 }
@@ -453,8 +466,10 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                         try {
                                             libraryClient.loadFolderToQueue(folder.file, replace = false, storedPlaylist = folder.isStoredPlaylist)
                                             snackbarMessage = "Added to playlist"
+                                        } catch (e: CancellationException) {
+                                            throw e
                                         } catch (e: Exception) {
-                                            snackbarMessage = "Failed: ${e.message}"
+                                            snackbarMessage = "Failed: ${e.message ?: e.javaClass.simpleName}"
                                         } finally {
                                             addingFile = null
                                         }
@@ -464,7 +479,7 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                 modifier = Modifier.fillMaxWidth().height(48.dp),
                                 shape = RoundedCornerShape(12.dp)
                             ) {
-                                Icon(Icons.Default.PlaylistAdd, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(20.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("Add to Playlist", style = MaterialTheme.typography.labelLarge)
                             }
@@ -476,8 +491,10 @@ fun NetworkSharesScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                         try {
                                             libraryClient.loadFolderToQueue(folder.file, replace = true, storedPlaylist = folder.isStoredPlaylist)
                                             snackbarMessage = "Replaced playlist"
+                                        } catch (e: CancellationException) {
+                                            throw e
                                         } catch (e: Exception) {
-                                            snackbarMessage = "Failed: ${e.message}"
+                                            snackbarMessage = "Failed: ${e.message ?: e.javaClass.simpleName}"
                                         } finally {
                                             addingFile = null
                                         }

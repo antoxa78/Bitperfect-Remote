@@ -1,6 +1,7 @@
 package com.antoxa78.bitperfectremote.ui
 
 import androidx.compose.foundation.clickable
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -69,7 +70,10 @@ private fun MpdDiscoveryDialog(
         servers = emptyList()
         try {
             discovery.discover()
-                .catch { errorMessage = it.message ?: "Network scan failed" }
+                .catch {
+                    if (it is CancellationException) throw it
+                    errorMessage = it.message ?: "Network scan failed"
+                }
                 .collect { servers = it }
         } finally {
             scanning = false

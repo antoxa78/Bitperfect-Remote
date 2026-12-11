@@ -9,20 +9,16 @@ Built with **Kotlin** and **Jetpack Compose**.
 ## Features
 
 - **Playback Control**: Play, pause, stop, next/previous track, seek bar with real-time progress.
-- **Volume & Controls**: Volume slider, repeat, single, random/shuffle, and consume modes.
+- **Volume & Controls**: Volume slider, repeat, single, random/shuffle, and consume modes where supported by the server.
 - **Audio Stream Info**: Displays real-time audio format (bitrate, sample rate, bit depth, channels).
 - **Music Library Browser**: Browse your music collection by directories and files, add songs/folders to the queue or play immediately.
 - **Queue Management**: View, reorder, clear, and manage current playback queue.
 - **Album Art**: Built-in support for fetching and displaying album artwork.
 - **Theming & Customization**:
   - Dark / Light / System theme support
-  - Multiple accent colors (Blue, Green, Purple, Orange, Red, Teal, Pink, Indigo)
+  - Multiple accent colors (Blue, Neon, Teal, Pink, Indigo, Black, Purple)
 - **Auto-connect & Reconnect**: Automatically reconnects when opening the app or waking the screen.
 - **Password Support**: Supports password-protected MPD servers.
-
-## Screenshots
-
-<!-- Add screenshots here -->
 
 ## Getting Started
 

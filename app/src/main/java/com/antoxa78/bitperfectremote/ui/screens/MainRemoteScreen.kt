@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -97,7 +98,7 @@ fun MainRemoteScreen(
                     )
                 }
                 
-                Divider(modifier = Modifier.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
 
                 NavigationDrawerItem(
                     icon = { Icon(Icons.Default.LibraryMusic, contentDescription = null) },
@@ -238,9 +239,9 @@ fun MainRemoteScreen(
                     )
                 }
                 
-                Divider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                 NavigationDrawerItem(
-                    icon = { Icon(Icons.Default.ExitToApp, contentDescription = null) },
+                    icon = { Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null) },
                     label = { Text("Disconnect") },
                     selected = false,
                     onClick = {
@@ -328,7 +329,7 @@ fun MainRemoteScreen(
                         // Balance the leading 48dp menu button so the title stays centered.
                         Spacer(modifier = Modifier.width(48.dp))
                     }
-                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 }
             },
             bottomBar = {
@@ -342,7 +343,7 @@ fun MainRemoteScreen(
                         onClick = { selectedTab = 0 }
                     )
                     NavigationBarItem(
-                        icon = { Icon(if (selectedTab == 1) Icons.Default.QueueMusic else Icons.Default.List, contentDescription = "Queue") },
+                        icon = { Icon(if (selectedTab == 1) Icons.AutoMirrored.Filled.QueueMusic else Icons.AutoMirrored.Filled.List, contentDescription = "Queue") },
                         label = { Text("Queue") },
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 }
@@ -441,6 +442,7 @@ fun MainRemoteScreen(
 fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackInfo) {
     val coverArt by viewModel.coverArt.collectAsState()
     val coverArtUrl by viewModel.coverArtUrl.collectAsState()
+    val supportedCommands by viewModel.supportedCommands.collectAsState()
 
     Column(
         modifier = Modifier
@@ -519,9 +521,10 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
             Spacer(modifier = Modifier.height(12.dp))
 
             // Song Info (pinned at the bottom of the flexible area)
+            val hasSong = song.file.isNotBlank() || song.title.isNotBlank()
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = if (song.title.isBlank()) "No Media Playing" else song.title,
+                    text = if (!hasSong) "No Media Playing" else song.title.ifBlank { "Unknown Title" },
                     style = MaterialTheme.typography.headlineSmall.copy(
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.5.sp
@@ -533,7 +536,7 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = if (song.artist.isBlank()) "Bitperfect MPD" else song.artist,
+                    text = if (!hasSong) "Bitperfect MPD" else song.artist.ifBlank { "Unknown Artist" },
                     style = MaterialTheme.typography.titleMedium,
                     color = onSurfaceAccentColor(),
                     maxLines = 1,
@@ -587,7 +590,14 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
             // the new position so the thumb doesn't snap back in between.
             var seekDrag by remember { mutableStateOf<Float?>(null) }
             var seekTarget by remember(song.file) { mutableStateOf<Float?>(null) }
-            LaunchedEffect(status.elapsed) { if (seekDrag == null) seekTarget = null }
+            LaunchedEffect(status.elapsed, seekTarget, seekDrag) {
+                val target = seekTarget
+                if (seekDrag == null && target != null &&
+                    kotlin.math.abs(status.elapsed - target) < 1.5f
+                ) {
+                    seekTarget = null
+                }
+            }
             LaunchedEffect(seekTarget) {
                 if (seekTarget != null) {
                     delay(3000)
@@ -671,6 +681,30 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
                     contentDescription = if (status.random) "Shuffle on" else "Shuffle off"
                 )
             }
+            if (supportedCommands.isEmpty() || supportedCommands.contains("single")) {
+                FilledTonalIconToggleButton(
+                    checked = status.single,
+                    onCheckedChange = { viewModel.toggleSingle() },
+                    colors = toggleColors
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FormatListNumbered,
+                        contentDescription = if (status.single) "Single on" else "Single off"
+                    )
+                }
+            }
+            if (supportedCommands.isEmpty() || supportedCommands.contains("consume")) {
+                FilledTonalIconToggleButton(
+                    checked = status.consume,
+                    onCheckedChange = { viewModel.toggleConsume() },
+                    colors = toggleColors
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoDelete,
+                        contentDescription = if (status.consume) "Consume on" else "Consume off"
+                    )
+                }
+            }
         }
 
         // Volume
@@ -694,22 +728,24 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
             if (!volumeDragging && volumeOverride == status.volume) volumeOverride = null
         }
         val shownVolume = volumeOverride ?: status.volume
+        val hasVolume = shownVolume in 0..100
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 imageVector = when {
-                    shownVolume <= 0 -> Icons.Default.VolumeOff
-                    shownVolume < 50 -> Icons.Default.VolumeDown
-                    else -> Icons.Default.VolumeUp
+                    !hasVolume || shownVolume <= 0 -> Icons.AutoMirrored.Filled.VolumeOff
+                    shownVolume < 50 -> Icons.AutoMirrored.Filled.VolumeDown
+                    else -> Icons.AutoMirrored.Filled.VolumeUp
                 },
-                contentDescription = "Volume",
+                contentDescription = if (hasVolume) "Volume" else "Volume unavailable",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(20.dp)
             )
             Slider(
-                value = (shownVolume / 100f).coerceIn(0f, 1f),
+                value = (shownVolume.coerceIn(0, 100) / 100f),
+                enabled = hasVolume,
                 onValueChange = { newValue ->
                     volumeDragging = true
                     volumeOverride = (newValue * 100).roundToInt().coerceIn(0, 100)
@@ -721,7 +757,7 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
             )
             Text(
-                text = "$shownVolume%",
+                text = if (hasVolume) "$shownVolume%" else "Volume unavailable",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.widthIn(min = 36.dp),
@@ -740,6 +776,15 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
                 modifier = Modifier.size(56.dp)
             ) {
                 Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(28.dp))
+            }
+
+            if (supportedCommands.isEmpty() || supportedCommands.contains("stop")) {
+                FilledTonalIconButton(
+                    onClick = { viewModel.stop() },
+                    modifier = Modifier.size(56.dp)
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(28.dp))
+                }
             }
 
             LargeFloatingActionButton(
@@ -769,6 +814,7 @@ fun NowPlayingTab(viewModel: PlayerViewModel, status: PlayerStatus, song: TrackI
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QueueTab(viewModel: PlayerViewModel, playlist: List<QueueItem>, currentSongId: Int) {
+    val supportedCommands by viewModel.supportedCommands.collectAsState()
     if (playlist.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -816,15 +862,27 @@ fun QueueTab(viewModel: PlayerViewModel, playlist: List<QueueItem>, currentSongI
                         color = onSurfaceAccentColor(),
                         modifier = Modifier.weight(1f)
                     )
-                    Text(
-                        text = when {
-                            currentIndex >= 0 -> "${currentIndex + 1} of ${playlist.size}"
-                            playlist.size == 1 -> "1 track"
-                            else -> "${playlist.size} tracks"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = when {
+                                currentIndex >= 0 -> "${currentIndex + 1} of ${playlist.size}"
+                                playlist.size == 1 -> "1 track"
+                                else -> "${playlist.size} tracks"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (supportedCommands.isEmpty() || supportedCommands.contains("clear")) {
+                            IconButton(onClick = { viewModel.clearQueue() }) {
+                                Icon(
+                                    imageVector = Icons.Default.ClearAll,
+                                    contentDescription = "Clear queue",
+                                    modifier = Modifier.size(20.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -872,7 +930,7 @@ fun QueueTab(viewModel: PlayerViewModel, playlist: List<QueueItem>, currentSongI
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = item.artist,
+                                text = item.artist.ifBlank { "Unknown Artist" },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -881,6 +939,21 @@ fun QueueTab(viewModel: PlayerViewModel, playlist: List<QueueItem>, currentSongI
                         }
 
                         Spacer(modifier = Modifier.width(4.dp))
+
+                        if (supportedCommands.isEmpty() || supportedCommands.contains("moveid")) {
+                            IconButton(
+                                onClick = { viewModel.moveInQueue(item.id, index - 1) },
+                                enabled = index > 0
+                            ) {
+                                Icon(Icons.Default.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(
+                                onClick = { viewModel.moveInQueue(item.id, index + 1) },
+                                enabled = index < playlist.lastIndex
+                            ) {
+                                Icon(Icons.Default.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(20.dp))
+                            }
+                        }
 
                         // Removes this entry from the queue. It sits inside the clickable
                         // card, so the tap is consumed here and the song isn't started.
@@ -906,20 +979,29 @@ fun QueueTab(viewModel: PlayerViewModel, playlist: List<QueueItem>, currentSongI
 }
 
 private fun formatTime(seconds: Float): String {
-    val totalSecs = seconds.toInt()
-    val mins = totalSecs / 60
+    val totalSecs = if (seconds.isFinite()) seconds.toInt().coerceAtLeast(0) else 0
+    val hours = totalSecs / 3600
+    val mins = (totalSecs % 3600) / 60
     val secs = totalSecs % 60
-    return String.format(Locale.ROOT, "%d:%02d", mins, secs)
+    return if (hours > 0) {
+        String.format(Locale.ROOT, "%d:%02d:%02d", hours, mins, secs)
+    } else {
+        String.format(Locale.ROOT, "%d:%02d", mins, secs)
+    }
 }
 
 private fun buildAudioInfo(status: PlayerStatus): String {
     val parts = mutableListOf<String>()
-    if (status.bitDepth > 0) {
-        parts.add(if (status.bitDepth == 32) "32-bit float" else "${status.bitDepth}-bit")
+    if (status.bitDepthLabel.isNotBlank()) {
+        parts.add(status.bitDepthLabel)
+    } else if (status.bitDepth > 0) {
+        parts.add("${status.bitDepth}-bit")
     }
     if (status.sampleRate > 0) {
         val khz = status.sampleRate / 1000.0
-        parts.add("%.1f kHz".format(khz))
+        parts.add(String.format(Locale.ROOT, "%.1f kHz", khz))
+    } else if (status.sampleRateRaw.isNotBlank()) {
+        parts.add(status.sampleRateRaw)
     }
     if (status.channels > 0) {
         parts.add(
