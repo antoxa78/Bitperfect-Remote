@@ -2,6 +2,7 @@ package com.antoxa78.bitperfectremote.ui
 
 import android.app.Application
 import android.content.SharedPreferences
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -231,7 +232,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _coverArtUrl = MutableStateFlow<String?>(null)
     val coverArtUrl: StateFlow<String?> = _coverArtUrl.asStateFlow()
 
-    private var lastFetchedArtFile = ""
+    private val artworkState = ArtworkRequestState()
     private var artJob: Job? = null
 
     private val _playlist = MutableStateFlow<List<QueueItem>>(emptyList())
@@ -383,6 +384,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun startPolling(host: String, port: Int, password: String) {
         pollJob?.cancel()
+        resetArtworkConnection()
         pollJob = viewModelScope.launch {
             _connectionError.value = null
             publishError()
@@ -442,7 +444,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             attempts++
             try {
                 client.disconnect()
-                if (client.connect(host, port, password)) return true
+                if (client.connect(host, port, password)) {
+                    // The artwork socket may be just as stale as the main one.
+                    resetArtworkConnection()
+                    return true
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -466,7 +472,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // must NEVER affect the main connection state or trigger reconnection.
     private fun requestCoverArt(file: String, artist: String, title: String) {
         if (file.isBlank()) {
-            lastFetchedArtFile = ""
+            artworkState.reset()
             _coverArt.value = null
             _coverArtUrl.value = null
             artJob?.cancel()
@@ -474,8 +480,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val key = "$file\u0001$artist\u0001$title"
-        if (key == lastFetchedArtFile) return
-        lastFetchedArtFile = key
+        if (!artworkState.beginRequest(key, SystemClock.elapsedRealtime())) return
         _coverArt.value = null
         _coverArtUrl.value = null
         val previousJob = artJob
@@ -497,16 +502,57 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     val url = OnlineArtwork.resolveTrackArtwork(lookupArtist, lookupTitle)
-                    if (key == lastFetchedArtFile) _coverArtUrl.value = url
+                    if (artworkState.isCurrent(key)) {
+                        artworkState.onCompleted(key)
+                        _coverArtUrl.value = url
+                    }
                 } else {
-                    if (!artClient.isConnected) artClient.connect(connHost, connPort, connPassword)
+                    if (!artClient.isConnected &&
+                        !artClient.connect(connHost, connPort, connPassword)
+                    ) {
+                        throw IllegalStateException("Artwork connection failed")
+                    }
                     val art = artClient.getAlbumArt(file)
-                    if (key == lastFetchedArtFile) _coverArt.value = art
+                    if (artworkState.isCurrent(key)) {
+                        artworkState.onCompleted(key)
+                        _coverArt.value = art
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // Artwork failures are isolated from playback and connection health.
+                // Do not cache a failure: the next poll retries after a short
+                // backoff. This is the normal path after unlock, when the artwork
+                // socket may have died while the screen was off.
+                artworkState.onFailed(key, SystemClock.elapsedRealtime())
+                Log.w(TAG, "Artwork fetch failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Drops stale artwork sockets and forces a fresh fetch on the next poll. */
+    private fun resetArtworkConnection() {
+        artJob?.cancel()
+        artClient.disconnect()
+        artworkState.reset()
+    }
+
+    /**
+     * Called when the app returns to the foreground. The screen may have been
+     * locked long enough for the artwork socket to die and for the first fetch of
+     * a track changed in the background to fail, so retry right away.
+     */
+    fun onAppResumed() {
+        if (explicitDisconnect) return
+        artworkState.allowImmediateRetry()
+        if (!client.isConnected) return
+        viewModelScope.launch {
+            try {
+                refresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Polling/reconnection handles connection failures.
             }
         }
     }

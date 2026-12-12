@@ -1,6 +1,5 @@
 package com.antoxa78.bitperfectremote.data
 
-import android.util.Log
 import com.antoxa78.bitperfectremote.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +14,7 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Resolves album artwork for internet radio streams. MPD's `albumart`/`readpicture`
@@ -33,16 +33,14 @@ object OnlineArtwork {
         .callTimeout((TIMEOUT_MS * 2).toLong(), TimeUnit.MILLISECONDS)
         .build()
 
+    /**
+     * Returns the artwork URL, or null when no catalog match exists.
+     * Network/server failures are thrown so the caller can retry instead of
+     * caching "no artwork" for a track whose lookup merely failed.
+     */
     suspend fun resolveTrackArtwork(artist: String, title: String): String? = withContext(Dispatchers.IO) {
         if (title.isBlank() || title == "Unknown Title") return@withContext null
-        try {
-            deezerArtwork(artist, title) ?: itunesArtwork(artist, title)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to resolve artwork: ${e.javaClass.simpleName}")
-            null
-        }
+        deezerArtwork(artist, title) ?: itunesArtwork(artist, title)
     }
 
     private fun escapeSearchValue(value: String): String =
@@ -60,7 +58,7 @@ object OnlineArtwork {
             }
         }
         val url = "https://api.deezer.com/search?q=${URLEncoder.encode(rawQuery, "UTF-8")}&limit=1"
-        val body = httpGet(url) ?: return null
+        val body = httpGet(url)
         return jsonString(body, "cover_big")?.takeIf { it.isNotBlank() }
             ?: jsonString(body, "cover_medium")?.takeIf { it.isNotBlank() }
     }
@@ -70,13 +68,13 @@ object OnlineArtwork {
         val raw = if (effectiveArtist == null) title else "$effectiveArtist $title"
         val term = URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
         val url = "https://itunes.apple.com/search?term=$term&entity=song&media=music&limit=1"
-        val body = httpGet(url) ?: return null
+        val body = httpGet(url)
         val art = jsonString(body, "artworkUrl100")?.takeIf { it.isNotBlank() } ?: return null
         // iTunes serves artwork at the size encoded in the URL path; upscale to 600x600.
         return art.replace("100x100bb", "600x600bb")
     }
 
-    internal suspend fun httpGet(url: String): String? = suspendCancellableCoroutine { continuation ->
+    internal suspend fun httpGet(url: String): String = suspendCancellableCoroutine { continuation ->
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "BitperfectRemote/${BuildConfig.VERSION_NAME}")
@@ -87,19 +85,20 @@ object OnlineArtwork {
 
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) continuation.resume(null)
+                if (continuation.isActive) continuation.resumeWithException(e)
             }
 
             override fun onResponse(call: Call, response: Response) {
                 try {
                     response.use { r ->
-                        val body = if (r.isSuccessful) r.body?.string() else null
+                        if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+                        val body = r.body?.string() ?: throw IOException("Empty response body")
                         if (continuation.isActive) continuation.resume(body)
                     }
                 } catch (e: CancellationException) {
                     // The caller cancelled; `invokeOnCancellation` cancelled the call.
                 } catch (e: Exception) {
-                    if (continuation.isActive) continuation.resume(null)
+                    if (continuation.isActive) continuation.resumeWithException(e)
                 }
             }
         })

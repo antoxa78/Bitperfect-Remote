@@ -255,19 +255,21 @@ class MpdClient(private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS) {
     private fun commandName(command: String): String =
         command.takeWhile { !it.isWhitespace() }.take(64)
 
+    /**
+     * Returns the artwork bytes, or null when the server definitively has no
+     * artwork for [uri]. I/O failures and malformed responses are thrown so the
+     * caller can retry; null never means "try again later".
+     */
     suspend fun getAlbumArt(uri: String): ByteArray? = withContext(Dispatchers.IO) {
         if (uri.isBlank()) return@withContext null
         mutex.withLock {
-            val w = writer ?: return@withContext null
-            val bis = inputStream ?: return@withContext null
+            val w = writer ?: throw IllegalStateException("Not connected")
+            val bis = inputStream ?: throw IllegalStateException("Not connected")
 
             try {
                 // Attempt albumart first, then fall back to readpicture.
-                var result = readBinaryFull(w, bis, "albumart", uri)
-                if (result == null) {
-                    result = readBinaryFull(w, bis, "readpicture", uri)
-                }
-                return@withContext result
+                readBinaryFull(w, bis, "albumart", uri)
+                    ?: readBinaryFull(w, bis, "readpicture", uri)
             } catch (e: CancellationException) {
                 disconnectInternal()
                 throw e
@@ -276,8 +278,8 @@ class MpdClient(private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS) {
                 // artwork is returned; close this connection for recreation next time.
                 disconnectInternal()
                 Log.e(TAG, "Failed to fetch album art: ${e.javaClass.simpleName}")
+                throw e
             }
-            null
         }
     }
 

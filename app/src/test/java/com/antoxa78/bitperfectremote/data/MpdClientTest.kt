@@ -96,6 +96,37 @@ class MpdClientTest {
         server.use {
             val client = MpdClient()
             check(client.connect("127.0.0.1", server.localPort))
+            // A truncated response must surface as an error so the UI retries,
+            // never as null ("this track has no artwork").
+            val error = runCatching { client.getAlbumArt("song.mp3") }.exceptionOrNull()
+            assertTrue("expected IOException, got $error", error is java.io.IOException)
+            client.disconnect()
+        }
+        thread.join(3000)
+    }
+
+    @Test fun `no-artwork response returns null without throwing`() = runBlocking {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val thread = Thread {
+            server.accept().use { socket ->
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
+                val writer = PrintWriter(socket.getOutputStream().writer(StandardCharsets.UTF_8), true)
+                writer.println("OK MPD 0.23.5")
+                while (true) {
+                    val command = reader.readLine() ?: break
+                    // albumart is unknown, readpicture answers OK without data.
+                    if (command.startsWith("albumart")) {
+                        writer.println("ACK [5@0] {albumart} unknown command \"albumart\"")
+                    } else {
+                        writer.println("OK")
+                    }
+                }
+            }
+        }
+        thread.start()
+        server.use {
+            val client = MpdClient()
+            check(client.connect("127.0.0.1", server.localPort))
             assertNull(client.getAlbumArt("song.mp3"))
             client.disconnect()
         }

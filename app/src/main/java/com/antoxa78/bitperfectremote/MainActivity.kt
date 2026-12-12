@@ -59,7 +59,12 @@ class MainActivity : ComponentActivity() {
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) autoConnectSavedServer(viewModel)
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        autoConnectSavedServer(viewModel)
+                        // Retry artwork immediately: a fetch made while the screen
+                        // was locked may have failed on a dead socket/network.
+                        viewModel.onAppResumed()
+                    }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose {
